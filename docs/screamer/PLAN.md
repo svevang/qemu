@@ -420,8 +420,27 @@ longer touches `DBDMA_channel`; `mac_dbdma.c` exports four helpers:
 - Re-tested: full suite passes on both machines (playback, capture,
   migration during playback and capture, PipeWire content).
 
+**Jack sense:** codec status bits 0-3 now report plugged-in jacks.
+- **`jack-sense` property:** a runtime-settable `uint8` (0-15, default 0
+  = nothing plugged, the old behaviour). Set it with `-global
+  screamer.jack-sense=N` at startup, or `qom-set` on the screamer at
+  runtime.
+- **What a bit means depends on the machine and OS.** Linux reads bit 2
+  (`MASK_LOCONN`, 0x4) as "headphones" for `device-id` 5, which is what
+  OpenBIOS reports on both machines. Bit 3 (0x8) is `MASK_HDPCONN` on
+  other models.
+- **Port change:** a runtime change sets `PORTCHG` (sound control bit 12).
+- **Status IRQ** (macio IRQ 0, previously never raised): level =
+  (`PORTCHG` and `IEPC`) or (`CNTLERR` and `IEE`). `PORTCHG` and
+  `CNTLERR` are now write-1-to-clear, as Linux's `snd_pmac_ctrl_intr`
+  expects. Before, the write-back would have stored them.
+- **VMState v3** adds `jack_sense` (v2 streams still load).
+- **Effect on audio:** with Auto Mute on, Linux mutes output C and
+  unmutes A when "headphones" are plugged. The device plays the louder
+  unmuted output, so sound continues either way.
+- Tested with `check-jack.py` (section 3). The full suite still passes.
+
 **Not done:**
-- Headphone sense bits (`codec_stat` bits 0-3) always read 0.
 - Mac OS 9 testing.
 
 ### Effort estimate
@@ -680,6 +699,34 @@ while the codec reg 0 mux has no source, as the real chip would.
 frequency blip at 1.7 s. c1, c2 and c4 have been identical every time.
 The device only scales by a fixed factor, so the spread comes from
 outside it. I haven't investigated further.
+
+### Jack sense (`check-jack.py`)
+
+**Steps:**
+1. Boot the Debian guest with `snd-powermac` loaded and Auto Mute on
+   (the default). The guest prints its state:
+   - `Headphone Detection`
+   - the output A switch: `Master`, or `Line out` on mac99, which Linux
+     treats as a G4 AGP
+   - the `Speaker` switch
+   - the count of the `PMac` control interrupt
+2. At each step the host runs `qom-set <screamer> jack-sense N` over the
+   monitor, and the guest waits for its state to change.
+
+**Results (2026-11-25):** identical on mac99 and g3beige, all ok.
+
+| step | jack-sense | hp | out A | speaker | irq |
+|---|---|---|---|---|---|
+| boot | 0 | off | off | on | 0 |
+| plug | 4 | on | on | off | 1 |
+| extra jack | 12 | on | on | off | 2 |
+| unplug | 0 | off | off | on | 3 |
+
+- Exactly one interrupt per change, so the status IRQ is lowered when
+  the guest clears `PORTCHG`. There's no interrupt storm on g3beige's
+  Heathrow PIC.
+- `-global screamer.jack-sense=4` is applied at startup, and 16 is
+  rejected.
 
 **Still to do at level 3:**
 - Mac OS 9.1/9.2 with your own media: startup chime and alerts, on both

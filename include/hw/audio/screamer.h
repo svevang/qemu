@@ -77,6 +77,7 @@ struct ScreamerState {
 
     uint32_t regs[6];
     uint32_t codec_ctrl_regs[8];
+    uint8_t jack_sense;     /* codec status bits 0-3: jacks plugged in */
 
     /* migration */
     bool tx_deferred;       /* saved: a TX request was deferred */

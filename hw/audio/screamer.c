@@ -36,6 +36,8 @@
 #include "system/dma.h"
 #include "system/runstate.h"
 #include "migration/vmstate.h"
+#include "qapi/visitor.h"
+#include "qapi/qapi-builtin-type-infos.h"
 #include "trace.h"
 
 /* chip registers */
@@ -47,6 +49,16 @@
 #define FRAME_CNT_REG  0x5
 
 #define CODEC_CTRL_MASKECMD        (0x1 << 24)
+
+/* sound control register: status bits (write 1 to clear) and enables */
+#define SND_CTRL_CNTLERR   (1 << 11)   /* codec error */
+#define SND_CTRL_PORTCHG   (1 << 12)   /* port (jack) sense changed */
+#define SND_CTRL_IEE       (1 << 13)   /* interrupt on CNTLERR */
+#define SND_CTRL_IEPC      (1 << 14)   /* interrupt on PORTCHG */
+#define SND_CTRL_W1C       (SND_CTRL_CNTLERR | SND_CTRL_PORTCHG)
+
+/* codec status register: port sense bits */
+#define CODEC_STAT_SENSE_MASK      0xf
 #define CODEC_CTRL1_RECALIBRATE    0x4
 
 #define CODEC_STAT_MANUFACTURER_CRYSTAL    0x100
@@ -466,14 +478,66 @@ static void screamer_update_input_volume(ScreamerState *s)
     }
 }
 
+/* The status IRQ: port change or codec error, if enabled */
+static void screamer_update_irq(ScreamerState *s)
+{
+    uint32_t ctrl = s->regs[SND_CTRL_REG];
+    bool level = ((ctrl & SND_CTRL_PORTCHG) && (ctrl & SND_CTRL_IEPC)) ||
+                 ((ctrl & SND_CTRL_CNTLERR) && (ctrl & SND_CTRL_IEE));
+
+    qemu_set_irq(s->irq, level);
+}
+
 static void screamer_control_write(ScreamerState *s, uint32_t val)
 {
-    /* Basic rate selection */
+    /* PORTCHG and CNTLERR are status bits: writing 1 clears them */
+    uint32_t status = s->regs[SND_CTRL_REG] & SND_CTRL_W1C & ~val;
+
     s->rate = SND_CTRL_RATE(val);
-    s->regs[SND_CTRL_REG] = val;
+    s->regs[SND_CTRL_REG] = (val & ~SND_CTRL_W1C) | status;
 
     trace_screamer_control_write(val, s->rate);
     screamer_update_settings(s, false);
+    screamer_update_irq(s);
+}
+
+/*
+ * Port sense: which jacks have something plugged in (codec status bits
+ * 0-3). The meaning of each bit depends on the machine; Linux reads bit 2
+ * (line out) as "headphones" for device-id 5, which is what OpenBIOS
+ * reports. Settable at runtime (qom-set) to emulate plugging in, which
+ * raises PORTCHG like the real chip.
+ */
+static void screamer_get_jack_sense(Object *obj, Visitor *v, const char *name,
+                                    void *opaque, Error **errp)
+{
+    ScreamerState *s = SCREAMER(obj);
+
+    visit_type_uint8(v, name, &s->jack_sense, errp);
+}
+
+static void screamer_set_jack_sense(Object *obj, Visitor *v, const char *name,
+                                    void *opaque, Error **errp)
+{
+    ScreamerState *s = SCREAMER(obj);
+    uint8_t val;
+
+    if (!visit_type_uint8(v, name, &val, errp)) {
+        return;
+    }
+    if (val & ~CODEC_STAT_SENSE_MASK) {
+        error_setg(errp, "jack-sense must be 0-15");
+        return;
+    }
+    trace_screamer_jack_sense(s->jack_sense, val);
+    if (val == s->jack_sense) {
+        return;
+    }
+    s->jack_sense = val;
+    if (DEVICE(obj)->realized) {
+        s->regs[SND_CTRL_REG] |= SND_CTRL_PORTCHG;
+        screamer_update_irq(s);
+    }
 }
 
 static void screamer_codec_write(ScreamerState *s, hwaddr addr, uint64_t val)
@@ -523,9 +587,9 @@ static uint64_t screamer_read(void *opaque, hwaddr addr, unsigned size)
             val = s->codec_ctrl_regs[(s->codec_ctrl_regs[7] >> 1) & 0x7];
         } else {
             /* Return status register */
-            val = s->regs[addr] & ~0xff00;
+            val = s->regs[addr] & ~(0xff00 | CODEC_STAT_SENSE_MASK);
             val |= CODEC_STAT_MANUFACTURER_CRYSTAL | CODEC_STAT_AWACS_REVISION |
-                   CODEC_STAT_MASK_VALID;
+                   CODEC_STAT_MASK_VALID | s->jack_sense;
         }
         break;
     case CLIP_CNT_REG:
@@ -609,6 +673,7 @@ static void screamer_reset_hold(Object *obj, ResetType type)
     s->rx_resume = false;
 
     screamer_update_settings(s, false);
+    screamer_update_irq(s);
 }
 
 /*
@@ -677,7 +742,7 @@ static void screamer_vm_state_change(void *opaque, bool running,
 
 static const VMStateDescription vmstate_screamer = {
     .name = "screamer",
-    .version_id = 2,
+    .version_id = 3,
     .minimum_version_id = 2,
     .pre_save = screamer_pre_save,
     .post_load = screamer_post_load,
@@ -693,6 +758,7 @@ static const VMStateDescription vmstate_screamer = {
         VMSTATE_UINT8_ARRAY(rxbuf, ScreamerState, SCREAMER_BUFFER_SIZE),
         VMSTATE_BOOL(rx_deferred, ScreamerState),
         VMSTATE_BOOL(in_active, ScreamerState),
+        VMSTATE_UINT8_V(jack_sense, ScreamerState, 3),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -755,6 +821,13 @@ static void screamer_class_init(ObjectClass *oc, const void *data)
     set_bit(DEVICE_CATEGORY_SOUND, dc->categories);
     device_class_set_props(dc, screamer_properties);
     rc->phases.hold = screamer_reset_hold;
+
+    object_class_property_add(oc, "jack-sense", "uint8", &uint8_type_info,
+                              screamer_get_jack_sense,
+                              screamer_set_jack_sense, NULL, NULL);
+    object_class_property_set_description(oc, "jack-sense",
+        "Codec port sense bits 0-3 (jacks plugged in); "
+        "changing it raises a port-change interrupt");
 }
 
 static const TypeInfo screamer_types[] = {
