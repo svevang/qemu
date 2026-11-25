@@ -317,7 +317,7 @@ These are not caused by porting, but they're needed for a usable result:
 7. Then fix 2b items 3, 6 and 7 (audio quality and stability).
 8. Then items 2 and 4 (VMState, capture), if they're wanted.
 9. Add a qtest that pokes the registers and checks codec status readback.
-   Optional.
+   Optional. *Done: `tests/qtest/screamer-test.c`, see section 3.*
 
 ### Port status (2026-11-24): QEMU branch `screamer-port`
 
@@ -733,7 +733,48 @@ outside it. I haven't investigated further.
   machines, with and without the old-world pointers (Mark's startup-hang
   report). Also confirm that removing the RX stub doesn't bring back the
   Mac OS 9 freeze it worked around.
-- A qtest for codec readback and the DBDMA IRQ pulse.
+
+### Register qtest (`tests/qtest/screamer-test.c`)
+
+**How it reaches the device:** no firmware runs under qtest, so the test
+maps macio itself:
+- it finds macio on the PCI bus through the host bridge's config
+  registers (Grackle on g3beige, UniNorth on mac99), by Apple vendor ID
+  and class `0xff00`
+- it maps BAR0 at `0x81000000`
+- registers are little-endian, so it byte-swaps around
+  `qtest_writel`/`readl`, as the guest's `stwbrx`/`lwbrx` would
+
+**Interrupts:**
+- **g3beige:** the Heathrow PIC latches an event bit on each rising edge
+  (screamer IRQs 8 and 17 aren't level-triggered) and shows the current
+  level separately. So a pulse reads as "event set, level clear".
+- **mac99 (OpenPIC):** the screamer's `sysbus-irq` outputs are
+  intercepted, which shows only the current level. An intercept
+  disconnects the line from the PIC, so the two methods can't be
+  combined.
+
+**Tests (each on both machines):**
+
+| test | checks |
+|---|---|
+| `codec-status` | status ID bits `0x403100`, jack-sense in bits 0-3, codec-control busy bit reads clear |
+| `codec-readback` | codec regs 0-6 read back through reg 7 readback mode; reg 1 recalibrate bit reads clear |
+| `control-portchg` | rate/subframe bits read back; `PORTCHG` can't be set by software, is set by a jack change, survives writing 0 and clears on write-back; status IRQ = `PORTCHG && IEPC`, including enabling IEPC with `PORTCHG` already pending; the same jack value again isn't a change |
+| `dma-irq-pulse` | an `OUTPUT_LAST` + `INTR_ALWAYS` command on channel 0x10 completes (status RUN+ACTIVE written back, residual 0). g3beige: event latched and level clear; mac99: level clear |
+
+**Results (2026-11-25):** 8/8 pass, about 1 s with
+`meson test qtest-ppc/screamer-test`.
+
+**Checking that it fails on the bugs it targets:**
+- With the control register storing `PORTCHG` as written,
+  `control-portchg` fails.
+- With the DBDMA IRQ raised instead of pulsed (the g3beige storm bug),
+  `dma-irq-pulse` fails on both machines.
+- With the code restored, all 8 pass again.
+
+**Limitation:** the codec readback indexing (2b-7) is now pinned down,
+but against this implementation, not the datasheet.
 
 ## Open questions
 
