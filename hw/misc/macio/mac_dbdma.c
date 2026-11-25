@@ -724,6 +724,13 @@ static void dbdma_control_write(DBDMA_channel *ch)
                         (value & PAUSE) ? "sett" : "clear");
     }
 
+    /*
+     * S0-S7 (DEVSTAT) are set and cleared by software. Commands test them
+     * through BRANCH_SEL/WAIT_SEL/INTR_SEL. Mac OS 9 stops sound input by
+     * setting S0 so the running INPUT_MORE (BR_IFSET) branches to a STOP.
+     */
+    status = (status & ~(mask & DEVSTAT)) | (value & mask & DEVSTAT);
+
     /* FLUSH is its own thing */
     if ((mask & FLUSH) && (value & FLUSH))  {
         DBDMA_DPRINTFCH(ch, " Setting FLUSH !\n");

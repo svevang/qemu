@@ -47,11 +47,13 @@
 #define DBDMA_CONTROL       0x00
 #define DBDMA_STATUS        0x04
 #define DBDMA_CMDPTR_LO     0x0c
+#define DBDMA_BRANCH_SEL    0x14
 #define DBDMA_RUN           0x8000
 #define DBDMA_ACTIVE        0x0400
 #define OUTPUT_LAST         0x1000
 #define DBDMA_STOP_CMD      0x7000
 #define INTR_ALWAYS         0x0030
+#define BR_IFSET            0x0004
 
 #define SCREAMER_TX_CHANNEL 0x10
 
@@ -325,6 +327,58 @@ static void test_dma_irq_pulse(const void *data)
     screamer_stop(t);
 }
 
+/*
+ * DBDMA device status bits S0-S7 are set by software through CONTROL's
+ * mask/value halves and tested by BR_IFSET. Mac OS 9 stops sound input
+ * this way: it sets S0 so the running INPUT_MORE branches to a STOP, then
+ * waits for ACTIVE to clear (it hung at boot when S0 writes were ignored).
+ */
+static void test_dbdma_devstat(const void *data)
+{
+    ScreamerTest *t = screamer_start(data);
+    uint32_t ch = MACIO_BAR + DBDMA_CH(SCREAMER_TX_CHANNEL);
+    uint8_t d[16];
+    int i;
+
+    /* set S0 and S2, then clear S0: masked bits only, RUN untouched */
+    le_write(t, ch + DBDMA_CONTROL, (0xffu << 16) | 0x05);
+    g_assert_cmphex(le_read(t, ch + DBDMA_STATUS), ==, 0x05);
+    le_write(t, ch + DBDMA_CONTROL, (0x01u << 16) | 0x00);
+    g_assert_cmphex(le_read(t, ch + DBDMA_STATUS), ==, 0x04);
+
+    /*
+     * With S0 set and BRANCH_SEL selecting S0, the first command branches
+     * over the second one to a STOP.
+     */
+    write_desc(t, DESC_ADDR, 0x100, OUTPUT_LAST | BR_IFSET, DATA_ADDR);
+    stl_le_p(d, DESC_ADDR + 48);
+    qtest_memwrite(t->qts, DESC_ADDR + 8, d, 4);         /* branch target */
+    write_desc(t, DESC_ADDR + 16, 0x100, OUTPUT_LAST, DATA_ADDR);
+    write_desc(t, DESC_ADDR + 32, 0, DBDMA_STOP_CMD, 0);
+    write_desc(t, DESC_ADDR + 48, 0, DBDMA_STOP_CMD, 0);
+
+    le_write(t, ch + DBDMA_BRANCH_SEL, (0x01u << 16) | 0x01);
+    le_write(t, ch + DBDMA_CONTROL, (0x01u << 16) | 0x01);
+    le_write(t, ch + DBDMA_CMDPTR_LO, DESC_ADDR);
+    le_write(t, ch + DBDMA_CONTROL, (DBDMA_RUN << 16) | DBDMA_RUN);
+
+    for (i = 0; i < 1000; i++) {
+        if (!(le_read(t, ch + DBDMA_STATUS) & DBDMA_ACTIVE)) {
+            break;
+        }
+        g_usleep(1000);
+    }
+    g_assert_cmphex(le_read(t, ch + DBDMA_STATUS) & DBDMA_ACTIVE, ==, 0);
+    g_assert_cmphex(le_read(t, ch + DBDMA_CMDPTR_LO), ==, DESC_ADDR + 48);
+
+    qtest_memread(t->qts, DESC_ADDR, d, sizeof(d));
+    g_assert_cmphex(lduw_le_p(&d[14]) & 0xff, ==, 0x05);   /* ran, S0|S2 */
+    qtest_memread(t->qts, DESC_ADDR + 16, d, sizeof(d));
+    g_assert_cmphex(lduw_le_p(&d[14]), ==, 0);              /* skipped */
+
+    screamer_stop(t);
+}
+
 static void add_tests(const ScreamerTestMachine *m)
 {
     static const struct {
@@ -335,6 +389,7 @@ static void add_tests(const ScreamerTestMachine *m)
         { "codec-readback", test_codec_readback },
         { "control-portchg", test_control_portchg },
         { "dma-irq-pulse", test_dma_irq_pulse },
+        { "dbdma-devstat", test_dbdma_devstat },
     };
     int i;
 
