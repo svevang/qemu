@@ -347,6 +347,8 @@ static void ppc_heathrow_init(MachineState *machine)
     /* Mac OS X requires a "known good" clock-frequency value; pass it one. */
     fw_cfg_add_i32(fw_cfg, FW_CFG_PPC_CLOCKFREQ, CLOCKFREQ);
     fw_cfg_add_i32(fw_cfg, FW_CFG_PPC_BUSFREQ, BUSFREQ);
+    /* local experiment: no screamer device yet, node is for DT inspection */
+    fw_cfg_add_i32(fw_cfg, FW_CFG_PPC_HAS_SCREAMER, 1);
 
     /* MacOS NDRV VGA driver */
     filename = qemu_find_file(QEMU_FILE_TYPE_BIOS, NDRV_VGA_FILENAME);
