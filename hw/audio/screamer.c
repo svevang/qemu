@@ -102,14 +102,30 @@ static void pmac_screamer_tx_transfer(DBDMA_io *io)
     io->dma_end(io);
 }
 
+/*
+ * How far TX DMA may run ahead of playback. Real hardware reads guest
+ * memory at the sample rate; Mac OS relies on that and fills its buffers
+ * just ahead of the DMA position, so if the whole ring were filled at
+ * once DMA would read buffers that hadn't been written yet (an exactly
+ * ring-sized dropout when a sound starts). 8 KB is ~46 ms at 44.1 kHz,
+ * several audio callback periods.
+ */
+#define SCREAMER_TX_LATENCY 0x2000
+
+static bool screamer_tx_fits(ScreamerState *s, int len)
+{
+    return s->count < SCREAMER_TX_LATENCY &&
+           s->count + len <= SCREAMER_BUFFER_SIZE;
+}
+
 static void pmac_screamer_tx(DBDMA_io *io)
 {
     ScreamerState *s = io->opaque;
 
-    if (s->count + io->len > SCREAMER_BUFFER_SIZE) {
+    if (!screamer_tx_fits(s, io->len)) {
         /*
-         * Not enough room yet, so defer completion until the audio
-         * callback has played enough. The channel stays "processing"
+         * Enough is queued, so defer completion until the audio callback
+         * has played some of it. The channel stays "processing"
          * meanwhile, so the DBDMA engine won't start another command.
          */
         memcpy(&s->io, io, sizeof(DBDMA_io));
@@ -335,7 +351,7 @@ static void screamer_out_cb(void *opaque, int avail)
     }
 
     /* Resume a deferred request as soon as it fits */
-    if (s->io.len && s->count + s->io.len <= SCREAMER_BUFFER_SIZE) {
+    if (s->io.len && screamer_tx_fits(s, s->io.len)) {
         DBDMA_io io = s->io;
 
         s->io.len = 0;

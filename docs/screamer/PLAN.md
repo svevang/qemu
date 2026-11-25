@@ -440,8 +440,12 @@ longer touches `DBDMA_channel`; `mac_dbdma.c` exports four helpers:
   unmuted output, so sound continues either way.
 - Tested with `check-jack.py` (section 3). The full suite still passes.
 
-**Not done:**
-- Mac OS 9 testing.
+**Mac OS 9 (2026-11-25):** Mac OS 9.2.2 boots on mac99 and plays alert
+sounds. It needed two fixes, see "Mac OS 9" in section 3:
+- **DBDMA:** CONTROL writes now set and clear the device status bits
+  S0-S7. Without that, Mac OS hung at "Starting Up…".
+- **Screamer:** TX DMA may only run 8 KB ahead of playback, not the whole
+  64 KB ring. Before, every sound had a 0.37 s dropout near its start.
 
 ### Effort estimate
 
@@ -729,10 +733,82 @@ outside it. I haven't investigated further.
   rejected.
 
 **Still to do at level 3:**
-- Mac OS 9.1/9.2 with your own media: startup chime and alerts, on both
-  machines, with and without the old-world pointers (Mark's startup-hang
-  report). Also confirm that removing the RX stub doesn't bring back the
-  Mac OS 9 freeze it worked around.
+- Mac OS 9 on g3beige. The install tested below is new-world (mac99)
+  only. Booting Mac OS 9 on g3beige needs an old-world ROM image, which
+  OpenBIOS doesn't provide.
+
+### Mac OS 9 (`/home/family/macos9`, Mac OS 9.2.2 on mac99)
+
+**Setup:**
+- The user's install, `macos9.img`, is never written. Each run boots a
+  fresh qcow2 overlay backed by it, with the `run.sh` machine options
+  (`mac99,via=pmu-adb,usb=on -cpu g4`, a USB mouse) and our OpenBIOS.
+- QEMU runs headless: `-display none`, a wav audiodev and `-trace
+  'screamer_*'`.
+- It's driven over QMP: `screendump`, `send-key`, and relative mouse
+  `input-send-event`.
+- The base image has a "did not shut down properly" dialog on every boot
+  and an "Apple Monitor Plugins" error. Neither is audio-related.
+
+**Bug 1: hang at "Starting Up…" (DBDMA S0-S7).**
+- The Sound Manager starts input DMA on channel 0x12, a ring of
+  `INPUT_MORE` commands with `BR_IFSET` to a STOP. It sets `BRANCH_SEL`
+  to `0x00010001`.
+- To stop input, it sets S0 through CONTROL (`0x00010001`), then spins
+  until `ACTIVE` clears. The loop is at guest `0x55a828`, polling
+  `0x80008904`.
+- `dbdma_control_write` ignored the DEVSTAT half of the mask/value pair,
+  so S0 never set, the branch was never taken, and the boot hung forever.
+- Mark's RX stub zeroed the channel status, which hid this. That was the
+  "FIXME: stop MacOS 9 freezing".
+- **Fix:** apply `mask & DEVSTAT` from CONTROL to STATUS (spec
+  behaviour: S0-S7 are software-controlled). The qtest `dbdma-devstat`
+  covers it.
+
+**Bug 2: 0.37 s dropout at the start of every sound (TX pacing).**
+- TX DMA was accepted whenever the 64 KB ring had room, so when a sound
+  started, DMA ran a whole ring (16384 frames, 0.37 s) ahead of real
+  time.
+- Mac OS queues 176-byte (`0xb0`) `OUTPUT_MORE` commands and writes
+  samples only just ahead of the DMA position. So the device read
+  buffers that weren't filled yet: exactly 16384 frames of zeros, after
+  about 0.19 s of sound.
+- Linux didn't show this, because ALSA fills whole periods ahead.
+- **Fix:** a request is accepted only while less than
+  `SCREAMER_TX_LATENCY` (8 KB, ~46 ms at 44.1 kHz) is queued, and it
+  must still fit the ring.
+
+**Results after both fixes (2026-11-25):**
+- **Boot:** it reaches the Finder. The driver sets 44.1 kHz and enables
+  `IEPC` (control `0x4011`), reads codec status `0x403100`, and ramps
+  attenuation 15→0 on outputs A and C.
+- **Sound control panel:**
+  - Alerts: lists the built-in sounds.
+  - Output: "Built-in".
+  - Input: CD and External Mic.
+- **Alert sounds** (Down arrow in the list plays each one), recorded with
+  `-audiodev wav`:
+
+| sound | length | peak | mid-sound zero gaps ≥ 2 ms |
+|---|---|---|---|
+| Glass | 0.66 s | 6944 | none (before the fix: 0.19 s, then 0.37 s of zeros, then the rest, 1.03 s in all) |
+| Indigo | 0.40 s | 13108 | none |
+| Laugh | 0.25 s | 12951 | none |
+| Logjam | 0.90 s | 10816 | none |
+| boot alert | 0.27 s | 11212 | none |
+
+  Every sound ends with ~5 ms of zeros before its last sample; that's
+  the same in all of them, so it's the sounds' own tails.
+- **Rate:** while Mac OS plays, each 10 ms output callback drains
+  ~1772 bytes, which is 44.1 kHz stereo real time. With the Input tab
+  open, Mac OS sends output in bursts of about 0.1–0.4 s with gaps of
+  about 0.5 s. That's the guest's own pattern: the device ring is empty
+  between bursts.
+- **Not tested:**
+  - recording through the Sound Manager (needs an app such as
+    SimpleSound)
+  - jack sense under Mac OS (it does enable `IEPC`)
+  - the old-world pointers
 
 ### Register qtest (`tests/qtest/screamer-test.c`)
 
@@ -762,8 +838,9 @@ maps macio itself:
 | `codec-readback` | codec regs 0-6 read back through reg 7 readback mode; reg 1 recalibrate bit reads clear |
 | `control-portchg` | rate/subframe bits read back; `PORTCHG` can't be set by software, is set by a jack change, survives writing 0 and clears on write-back; status IRQ = `PORTCHG && IEPC`, including enabling IEPC with `PORTCHG` already pending; the same jack value again isn't a change |
 | `dma-irq-pulse` | an `OUTPUT_LAST` + `INTR_ALWAYS` command on channel 0x10 completes (status RUN+ACTIVE written back, residual 0). g3beige: event latched and level clear; mac99: level clear |
+| `dbdma-devstat` | CONTROL sets and clears S0-S7 under its mask, leaving RUN alone. With S0 set and `BRANCH_SEL` = S0, a `BR_IFSET` command branches over the next command to a STOP; `ACTIVE` clears and CMDPTR = the branch target |
 
-**Results (2026-11-25):** 8/8 pass, about 1 s with
+**Results (2026-11-25):** 10/10 pass, about 1.5 s with
 `meson test qtest-ppc/screamer-test`.
 
 **Checking that it fails on the bugs it targets:**
@@ -771,7 +848,8 @@ maps macio itself:
   `control-portchg` fails.
 - With the DBDMA IRQ raised instead of pulsed (the g3beige storm bug),
   `dma-irq-pulse` fails on both machines.
-- With the code restored, all 8 pass again.
+- With the DBDMA S0-S7 fix reverted, `dbdma-devstat` fails.
+- With the code restored, all 10 pass again.
 
 **Limitation:** the codec readback indexing (2b-7) is now pinned down,
 but against this implementation, not the datasheet.
