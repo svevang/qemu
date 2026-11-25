@@ -53,6 +53,9 @@
 #define CODEC_STAT_AWACS_REVISION          0x3000
 #define CODEC_STAT_MASK_VALID              (0x1 << 22)
 
+/* Codec register 0 input mux: CD bit 9, mic bit 10, line bit 11 */
+#define CODEC_REG0_MUX_MASK   (0x7 << 9)
+
 /* SND_CTRL bits 8-10 select the sample rate */
 static const uint32_t screamer_rates[8] = {
     44100, 29400, 22050, 17640, 14700, 11025, 8820, 7350
@@ -238,6 +241,14 @@ static void screamer_in_cb(void *opaque, int avail)
         trace_screamer_audio_read(s->rx_count, len);
         if (!len) {
             break;
+        }
+        /*
+         * No input source selected means no signal, as on the real chip.
+         * Enforce it here too: backends that apply mute themselves (e.g.
+         * PipeWire) do so asynchronously, letting a few ms through.
+         */
+        if (!(s->codec_ctrl_regs[0x0] & CODEC_REG0_MUX_MASK)) {
+            memset(&s->rxbuf[wpos], 0, len);
         }
         s->rx_count += len;
         avail -= len;
@@ -435,7 +446,6 @@ static void screamer_update_volume(ScreamerState *s)
  * QEMU can't amplify, so maximum gain maps to full scale and lower gain
  * values attenuate by 1.5 dB per step. No source selected mutes input.
  */
-#define CODEC_REG0_MUX_MASK   (0x7 << 9)
 #define CODEC_GAIN_RIGHT(v)   ((v) & 0xf)
 #define CODEC_GAIN_LEFT(v)    (((v) >> 4) & 0xf)
 
