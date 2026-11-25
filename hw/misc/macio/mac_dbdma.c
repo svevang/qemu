@@ -562,6 +562,77 @@ void DBDMA_kick(DBDMAState *dbdma)
     qemu_bh_schedule(dbdma->bh);
 }
 
+/*
+ * Helpers for devices that complete DBDMA requests asynchronously (and
+ * may hold one back), so they needn't reach into DBDMA_channel.
+ */
+
+/*
+ * Only meaningful inside a flush hook: true if the control write that
+ * caused the flush stops the channel (RUN cleared or PAUSE set) rather
+ * than being a FLUSH command on a running channel. The status register
+ * isn't updated until after the hook, so apply the write here.
+ */
+bool DBDMA_flush_stops_channel(DBDMA_io *io)
+{
+    DBDMA_channel *ch = io->channel;
+    uint16_t mask = ch->regs[DBDMA_CONTROL] >> 16;
+    uint16_t value = ch->regs[DBDMA_CONTROL] & 0xffff;
+    uint32_t status = ch->regs[DBDMA_STATUS];
+
+    mask &= RUN | PAUSE;
+    status = (status & ~mask) | (value & mask);
+    return !(status & RUN) || (status & PAUSE);
+}
+
+/*
+ * Report the progress of the request in flight: write the current status
+ * and residual count (io->len) into the command in guest memory, without
+ * completing it. Guests (Mac OS) read these after a FLUSH. Does nothing
+ * if no request is in flight: the channel's current command may then
+ * already be completed, and the command pointer moved past it.
+ */
+void DBDMA_report_progress(DBDMA_io *io)
+{
+    DBDMA_channel *ch = io->channel;
+    dbdma_cmd *current = &ch->current;
+    uint16_t cmd;
+
+    if (!ch->io.processing) {
+        return;
+    }
+    cmd = le16_to_cpu(current->command) & COMMAND_MASK;
+    if (cmd == OUTPUT_MORE || cmd == OUTPUT_LAST ||
+        cmd == INPUT_MORE || cmd == INPUT_LAST) {
+        current->xfer_status = cpu_to_le16(ch->regs[DBDMA_STATUS]);
+        current->res_count = cpu_to_le16(io->len);
+        dbdma_cmdptr_save(ch);
+    }
+}
+
+/*
+ * Abandon the request in flight without completing it (no status
+ * write-back, no interrupt, no branch). The device must not call
+ * io->dma_end for it afterwards.
+ */
+void DBDMA_cancel(DBDMA_io *io)
+{
+    DBDMA_channel *ch = io->channel;
+
+    ch->io.processing = false;
+}
+
+/*
+ * Abandon the request in flight on channel nchan and have the engine
+ * issue the current command again (after migration, when the device
+ * couldn't keep the request).
+ */
+void DBDMA_reissue(DBDMAState *dbdma, int nchan)
+{
+    dbdma->channels[nchan].io.processing = false;
+    DBDMA_kick(dbdma);
+}
+
 void DBDMA_register_channel(void *dbdma, int nchan, qemu_irq irq,
                             DBDMA_rw rw, DBDMA_flush flush,
                             void *opaque)

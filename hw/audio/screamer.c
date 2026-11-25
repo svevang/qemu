@@ -108,52 +108,50 @@ static void pmac_screamer_tx(DBDMA_io *io)
     pmac_screamer_tx_transfer(io);
 }
 
-static void pmac_screamer_flush(DBDMA_io *io)
+/*
+ * DBDMA flush hooks. They run on a FLUSH command and when the guest stops
+ * the channel (clears RUN or sets PAUSE).
+ *
+ * A request is transferred all at once or not at all, so a deferred
+ * request has made no progress: report that (residual = full length) in
+ * its command, which is what Mac OS looks at after a flush.
+ *
+ * On a stop, also drop the deferred request: otherwise it would be
+ * completed later from stale guest memory, possibly after the guest has
+ * reprogrammed the channel for a new stream, and it would keep the
+ * channel busy so it couldn't start again.
+ */
+static void pmac_screamer_tx_flush(DBDMA_io *io)
 {
     ScreamerState *s = io->opaque;
-    DBDMA_channel *ch = io->channel;
-    dbdma_cmd *current = &ch->current;
-    uint16_t mask = ch->regs[DBDMA_CONTROL] >> 16;
-    uint16_t value = ch->regs[DBDMA_CONTROL] & 0xffff;
-    uint16_t cmd;
 
-    trace_screamer_dma_flush(ch->channel);
+    trace_screamer_dma_flush(s->tx_channel);
+    DBDMA_report_progress(io);
 
-    /*
-     * The flush hook also runs when the guest stops the channel (clears
-     * RUN or sets PAUSE). Drop any deferred request then: otherwise it
-     * would be completed later from stale guest memory, possibly after
-     * the guest has reprogrammed the channel for a new stream, and its
-     * "processing" flag would keep the channel from starting again.
-     */
-    if (((mask & RUN) && !(value & RUN)) || ((mask & PAUSE) && (value & PAUSE))) {
-        if (ch->channel == s->tx_channel && s->io.len) {
-            trace_screamer_dma_tx_drop(s->io.len);
-            s->io.len = 0;
-            ch->io.processing = false;
-        }
-        if (ch->channel == s->rx_channel) {
-            if (s->rx_io.len) {
-                trace_screamer_dma_rx_drop(s->rx_io.len);
-                s->rx_io.len = 0;
-                ch->io.processing = false;
-            }
-            /* capture stopped: release the input, discard stale samples */
-            screamer_set_input_active(s, false);
-            s->rx_rpos = 0;
-            s->rx_count = 0;
-        }
+    if (DBDMA_flush_stops_channel(io) && s->io.len) {
+        trace_screamer_dma_tx_drop(s->io.len);
+        s->io.len = 0;
+        DBDMA_cancel(io);
     }
+}
 
-    cmd = le16_to_cpu(current->command) & COMMAND_MASK;
-    if (cmd == OUTPUT_MORE || cmd == OUTPUT_LAST ||
-        cmd == INPUT_MORE || cmd == INPUT_LAST) {
-        current->xfer_status = cpu_to_le16(ch->regs[DBDMA_STATUS]);
-        current->res_count = cpu_to_le16(io->len);
+static void pmac_screamer_rx_flush(DBDMA_io *io)
+{
+    ScreamerState *s = io->opaque;
 
-        dma_memory_write(&address_space_memory, ch->regs[DBDMA_CMDPTR_LO],
-                         &ch->current, sizeof(dbdma_cmd),
-                         MEMTXATTRS_UNSPECIFIED);
+    trace_screamer_dma_flush(s->rx_channel);
+    DBDMA_report_progress(io);
+
+    if (DBDMA_flush_stops_channel(io)) {
+        if (s->rx_io.len) {
+            trace_screamer_dma_rx_drop(s->rx_io.len);
+            s->rx_io.len = 0;
+            DBDMA_cancel(io);
+        }
+        /* capture stopped: release the input, discard stale samples */
+        screamer_set_input_active(s, false);
+        s->rx_rpos = 0;
+        s->rx_count = 0;
     }
 }
 
@@ -296,10 +294,10 @@ void macio_screamer_register_dma(ScreamerState *s, void *dbdma,
     s->rx_channel = rxchannel;
     DBDMA_register_channel(dbdma, txchannel,
                            qdev_get_gpio_in_named(dev, "dbdma-irq", 0),
-                           pmac_screamer_tx, pmac_screamer_flush, s);
+                           pmac_screamer_tx, pmac_screamer_tx_flush, s);
     DBDMA_register_channel(dbdma, rxchannel,
                            qdev_get_gpio_in_named(dev, "dbdma-irq", 1),
-                           pmac_screamer_rx, pmac_screamer_flush, s);
+                           pmac_screamer_rx, pmac_screamer_rx_flush, s);
 }
 
 static void screamer_out_cb(void *opaque, int avail)
@@ -618,8 +616,8 @@ static void screamer_reset_hold(Object *obj, ResetType type)
  * holds pointers (dma_end etc.) that can't be migrated. It hasn't
  * completed and no data was consumed, and the DBDMA channel's current
  * command and registers are migrated by the DBDMA device. So only record
- * that one existed, and once the VM runs again clear the channel's
- * "processing" flag and kick DBDMA: it re-issues the same command into
+ * that one existed, and once the VM runs again have DBDMA abandon the
+ * request and issue the same command again (DBDMA_reissue()), into
  * pmac_screamer_tx(). Doing this from a run-state handler rather than
  * post_load avoids depending on the DBDMA device's load order (its own
  * load restores "processing").
@@ -666,14 +664,13 @@ static void screamer_vm_state_change(void *opaque, bool running,
     if (s->tx_resume) {
         s->tx_resume = false;
         trace_screamer_migrate_resume(s->tx_channel);
-        dbs->channels[s->tx_channel].io.processing = false;
+        DBDMA_reissue(dbs, s->tx_channel);
     }
     if (s->rx_resume) {
         s->rx_resume = false;
         trace_screamer_migrate_resume(s->rx_channel);
-        dbs->channels[s->rx_channel].io.processing = false;
+        DBDMA_reissue(dbs, s->rx_channel);
     }
-    DBDMA_kick(dbs);
 }
 
 static const VMStateDescription vmstate_screamer = {

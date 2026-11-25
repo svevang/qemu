@@ -174,5 +174,9 @@ void DBDMA_register_channel(void *dbdma, int nchan, qemu_irq irq,
                             DBDMA_rw rw, DBDMA_flush flush,
                             void *opaque);
 void DBDMA_kick(DBDMAState *dbdma);
+bool DBDMA_flush_stops_channel(DBDMA_io *io);
+void DBDMA_report_progress(DBDMA_io *io);
+void DBDMA_cancel(DBDMA_io *io);
+void DBDMA_reissue(DBDMAState *dbdma, int nchan);
 
 #endif
