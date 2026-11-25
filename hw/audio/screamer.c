@@ -50,21 +50,27 @@
 #define CODEC_STAT_AWACS_REVISION          0x3000
 #define CODEC_STAT_MASK_VALID              (0x1 << 22)
 
+/* Copy a DBDMA output request into the ring and complete it */
 static void pmac_screamer_tx_transfer(DBDMA_io *io)
 {
     ScreamerState *s = io->opaque;
+    uint32_t wpos = (s->rpos + s->count) % SCREAMER_BUFFER_SIZE;
+    uint32_t first = MIN((uint32_t)io->len, SCREAMER_BUFFER_SIZE - wpos);
 
-    trace_screamer_dma_tx(io->addr, io->len, s->bpos);
+    trace_screamer_dma_tx(io->addr, io->len, s->count);
 
-    dma_memory_read(&address_space_memory, io->addr, &s->buf[s->bpos],
-                    io->len, MEMTXATTRS_UNSPECIFIED);
-
-    s->bpos += io->len;
+    dma_memory_read(&address_space_memory, io->addr, &s->buf[wpos],
+                    first, MEMTXATTRS_UNSPECIFIED);
+    if (first < io->len) {
+        dma_memory_read(&address_space_memory, io->addr + first, s->buf,
+                        io->len - first, MEMTXATTRS_UNSPECIFIED);
+    }
+    s->count += io->len;
 
     /* Indicate success */
     io->len = 0;
 
-    /* Finish */
+    /* Finish: may chain straight into the next command */
     io->dma_end(io);
 }
 
@@ -72,30 +78,44 @@ static void pmac_screamer_tx(DBDMA_io *io)
 {
     ScreamerState *s = io->opaque;
 
-    if (s->bpos + io->len > SCREAMER_BUFFER_SIZE) {
+    if (s->count + io->len > SCREAMER_BUFFER_SIZE) {
         /*
-         * Not enough space in the buffer, so defer completion until the
-         * audio callback has drained it. The channel stays "processing"
+         * Not enough room yet, so defer completion until the audio
+         * callback has played enough. The channel stays "processing"
          * meanwhile, so the DBDMA engine won't start another command.
          */
         memcpy(&s->io, io, sizeof(DBDMA_io));
-        trace_screamer_dma_tx_defer(io->len, s->bpos);
+        trace_screamer_dma_tx_defer(io->len, s->count);
         return;
     }
-
-    s->io.addr = 0;
-    s->io.len = 0;
 
     pmac_screamer_tx_transfer(io);
 }
 
 static void pmac_screamer_flush(DBDMA_io *io)
 {
+    ScreamerState *s = io->opaque;
     DBDMA_channel *ch = io->channel;
     dbdma_cmd *current = &ch->current;
+    uint16_t mask = ch->regs[DBDMA_CONTROL] >> 16;
+    uint16_t value = ch->regs[DBDMA_CONTROL] & 0xffff;
     uint16_t cmd;
 
     trace_screamer_dma_flush(ch->channel);
+
+    /*
+     * The flush hook also runs when the guest stops the channel (clears
+     * RUN or sets PAUSE). Drop any deferred request then: otherwise it
+     * would be completed later from stale guest memory, possibly after
+     * the guest has reprogrammed the channel for a new stream, and its
+     * "processing" flag would keep the channel from starting again.
+     */
+    if (s->io.len && s->io.channel == ch &&
+        (((mask & RUN) && !(value & RUN)) || ((mask & PAUSE) && (value & PAUSE)))) {
+        trace_screamer_dma_tx_drop(s->io.len);
+        s->io.len = 0;
+        ch->io.processing = false;
+    }
 
     cmd = le16_to_cpu(current->command) & COMMAND_MASK;
     if (cmd == OUTPUT_MORE || cmd == OUTPUT_LAST ||
@@ -126,35 +146,63 @@ static void pmac_screamer_rx(DBDMA_io *io)
     io->dma_end(io);
 }
 
+/*
+ * The DBDMA engine only ever raises a channel IRQ, it never lowers it.
+ * Real DBDMA interrupts are per-completion pulses, and the old-world
+ * Heathrow PIC reports raw line levels (Linux's pmac_pic_get_irq() ORs in
+ * the LEVEL register for every line), so a line left high causes an
+ * interrupt storm in the guest. Turn each raise into a pulse.
+ */
+static void screamer_dbdma_irq(void *opaque, int n, int level)
+{
+    ScreamerState *s = opaque;
+
+    if (level) {
+        qemu_irq_pulse(n ? s->dma_rx_irq : s->dma_tx_irq);
+    }
+}
+
 void macio_screamer_register_dma(ScreamerState *s, void *dbdma,
                                  int txchannel, int rxchannel)
 {
+    DeviceState *dev = DEVICE(s);
+
     s->dbdma = dbdma;
-    DBDMA_register_channel(dbdma, txchannel, s->dma_tx_irq,
+    DBDMA_register_channel(dbdma, txchannel,
+                           qdev_get_gpio_in_named(dev, "dbdma-irq", 0),
                            pmac_screamer_tx, pmac_screamer_flush, s);
-    DBDMA_register_channel(dbdma, rxchannel, s->dma_rx_irq,
+    DBDMA_register_channel(dbdma, rxchannel,
+                           qdev_get_gpio_in_named(dev, "dbdma-irq", 1),
                            pmac_screamer_rx, pmac_screamer_flush, s);
 }
 
 static void screamer_out_cb(void *opaque, int avail)
 {
     ScreamerState *s = opaque;
-    int n, len;
 
-    if (s->bpos && s->ppos < s->bpos) {
-        n = MIN(s->bpos - s->ppos, (unsigned int)avail);
-        len = audio_be_write(s->audio_be, s->voice, &s->buf[s->ppos], n);
-        trace_screamer_audio_write(s->ppos, s->bpos, len);
-        s->ppos += len;
-        return;
+    /* Play as much as the backend takes, handling ring wrap-around */
+    while (avail > 0 && s->count > 0) {
+        uint32_t chunk = MIN(s->count, SCREAMER_BUFFER_SIZE - s->rpos);
+        size_t len;
+
+        chunk = MIN(chunk, (uint32_t)avail);
+        len = audio_be_write(s->audio_be, s->voice, &s->buf[s->rpos], chunk);
+        trace_screamer_audio_write(s->rpos, s->count, len);
+        if (!len) {
+            break;
+        }
+        s->rpos = (s->rpos + len) % SCREAMER_BUFFER_SIZE;
+        s->count -= len;
+        avail -= len;
     }
 
-    if (s->io.len) {
-        /* Buffer drained: restart it and complete the deferred request */
-        s->bpos = 0;
-        s->ppos = 0;
-        trace_screamer_dma_tx_resume(s->io.len);
-        pmac_screamer_tx_transfer(&s->io);
+    /* Resume a deferred request as soon as it fits */
+    if (s->io.len && s->count + s->io.len <= SCREAMER_BUFFER_SIZE) {
+        DBDMA_io io = s->io;
+
+        s->io.len = 0;
+        trace_screamer_dma_tx_resume(io.len);
+        pmac_screamer_tx_transfer(&io);
     }
 }
 
@@ -187,17 +235,44 @@ static void screamer_update_settings(ScreamerState *s, bool force)
     audio_be_set_active_out(s->audio_be, s->voice, true);
 }
 
+/*
+ * Codec register 1 mute bits and the per-output volume registers, as in
+ * Linux sound/ppc/awacs.h. Output A (headphone/line out, Linux "Master")
+ * uses register 2; output C (speaker) uses register 4. Volume registers
+ * hold attenuation: right in bits 0-3, left in bits 6-9.
+ */
+#define CODEC_REG1_CMUTE   (1 << 7)    /* output C (speaker) mute */
+#define CODEC_REG1_AMUTE   (1 << 9)    /* output A (headphone) mute */
+#define CODEC_VOL_A        0x2
+#define CODEC_VOL_C        0x4
+#define CODEC_ATT_RIGHT(v) ((v) & 0xf)
+#define CODEC_ATT_LEFT(v)  (((v) >> 6) & 0xf)
+
 static void screamer_update_volume(ScreamerState *s)
 {
-    bool muted = s->codec_ctrl_regs[0x1] & 0x80;
-    uint8_t att_left = s->codec_ctrl_regs[0x4] & 0xf;
-    uint8_t att_right = (s->codec_ctrl_regs[0x4] & 0x3c0) >> 6;
+    uint32_t r1 = s->codec_ctrl_regs[0x1];
+    bool a_on = !(r1 & CODEC_REG1_AMUTE);
+    bool c_on = !(r1 & CODEC_REG1_CMUTE);
+    uint8_t att_l = 0xf, att_r = 0xf;
 
-    trace_screamer_set_volume(muted, att_left, att_right);
+    /*
+     * QEMU has a single output stream: play it at the louder of the
+     * unmuted outputs (least attenuation per channel).
+     */
+    if (a_on) {
+        att_l = MIN(att_l, CODEC_ATT_LEFT(s->codec_ctrl_regs[CODEC_VOL_A]));
+        att_r = MIN(att_r, CODEC_ATT_RIGHT(s->codec_ctrl_regs[CODEC_VOL_A]));
+    }
+    if (c_on) {
+        att_l = MIN(att_l, CODEC_ATT_LEFT(s->codec_ctrl_regs[CODEC_VOL_C]));
+        att_r = MIN(att_r, CODEC_ATT_RIGHT(s->codec_ctrl_regs[CODEC_VOL_C]));
+    }
 
-    audio_be_set_volume_out_lr(s->audio_be, s->voice, muted,
-                               (0xf - att_left) << 4,
-                               (0xf - att_right) << 4);
+    trace_screamer_set_volume(!a_on && !c_on, att_l, att_r);
+
+    /* 15 steps of attenuation -> 0..255 */
+    audio_be_set_volume_out_lr(s->audio_be, s->voice, !a_on && !c_on,
+                               (0xf - att_l) * 17, (0xf - att_r) * 17);
 }
 
 static void screamer_control_write(ScreamerState *s, uint32_t val)
@@ -227,8 +302,9 @@ static void screamer_codec_write(ScreamerState *s, hwaddr addr, uint64_t val)
     s->codec_ctrl_regs[addr] = val;
 
     switch (addr) {
-    case 0x1:   /* mute */
-    case 0x4:   /* speaker attenuation */
+    case 0x1:           /* mute bits */
+    case CODEC_VOL_A:   /* headphone/line-out attenuation */
+    case CODEC_VOL_C:   /* speaker attenuation */
         screamer_update_volume(s);
         break;
     }
@@ -333,8 +409,8 @@ static void screamer_reset_hold(Object *obj, ResetType type)
     memset(&s->io, 0, sizeof(s->io));
 
     s->rate = 44100;
-    s->bpos = 0;
-    s->ppos = 0;
+    s->rpos = 0;
+    s->count = 0;
 
     screamer_update_settings(s, false);
 }
@@ -364,6 +440,8 @@ static void screamer_init(Object *obj)
     sysbus_init_irq(d, &s->irq);
     sysbus_init_irq(d, &s->dma_tx_irq);
     sysbus_init_irq(d, &s->dma_rx_irq);
+    /* inputs fed by the DBDMA channels, forwarded as pulses */
+    qdev_init_gpio_in_named(DEVICE(obj), screamer_dbdma_irq, "dbdma-irq", 2);
 }
 
 static const Property screamer_properties[] = {

@@ -52,9 +52,10 @@ struct ScreamerState {
 
     AudioBackend *audio_be;
     SWVoiceOut *voice;
+    /* ring buffer between DBDMA (producer) and the audio backend */
     uint8_t buf[SCREAMER_BUFFER_SIZE];
-    uint32_t bpos;
-    uint32_t ppos;
+    uint32_t rpos;      /* next byte to play */
+    uint32_t count;     /* bytes buffered */
     uint32_t rate;
     /* format the voice is currently open with */
     uint32_t voice_rate;
