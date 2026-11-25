@@ -1,0 +1,47 @@
+### dev /pci/mac-io ls
+dev /pci/mac-io ls
+<phandle> via-cuda@16000
+<phandle> escc@13000
+<phandle> escc-legacy@12000
+<phandle> ata-3@20000
+<phandle> ata-3@21000
+<phandle> interrupt-controller@40000
+<phandle> davbus@14000
+ ok
+
+### dev /pci/mac-io/davbus .properties
+dev /pci/mac-io/davbus .properties
+name                      "davbus"
+device_type               "soundbus"
+compatible                "davbus"
+built-in                  <empty>
+reg                       00014000   00001000
+                          00008800   00000100
+                          00008900   00000100
+interrupts                -- 18 : 00 00 00 18 00 00 00 01 00 00 00 09 00 00 00 00 00 00 00 0a 00 00 00 00
+AAPL,requested-priorities -- c : 00 00 00 02 00 00 00 04 00 00 00 04
+AAPL,clock-id             "dav au45au49"
+interrupt-parent          <phandle>
+ ok
+
+### dev /pci/mac-io/davbus/sound .properties
+dev /pci/mac-io/davbus/sound .properties
+name                      "sound"
+device_type               "soundchip"
+compatible                {"screamer", "awacs"}
+model                     "343S0184"
+vendor-id                 106b
+device-id                 5
+sub-frame                 0
+object-model-version      1
+sample-rates              -- c : 00 00 00 02 56 22 00 00 ac 44 00 00
+#-detects                 3
+#-features                3
+#-outputs                 2
+#-inputs                  1
+icon-id                   ffffbf4d
+info-id                   ffffbf44
+name-id                   ffffbf4d
+default-monitor           "none"
+sound-objects             {"init operation 2 param 00000001 param-size 4", "feature index 0 model Proj7PowerControl", "feature index 1 model USBSubwoofer", "feature index 2 model NotifySSprockets", "detect bit-mask 2 bit-match 2 device 2 index 0 model InSenseBitsDetect", "detect bit-mask 4 bit-match 4 device 16 index 1 model InSenseBitsDetect", "detect bit-mask 1 bit-match 0 device 32 index 2 model InSenseBitsDetect", "input icon-id -16526 index 0 name-id -20520 port-connection 2 port-type 0x656D6963 zero-gain 0 model ExternalMic", "input icon-id -16526 index 1 name-id -20528 port-connection 2 port-type 0x73696E6A zero-gain 0 model InputPort", "input icon-id -20184 index 2 name-id -20540 port-connection 3 port-type 0x6d6f646d zero-gain 0 model InputPort", "input index 3 model NoInput", "output device-mask 2 device-match 0 icon-id -16563 index 0 name-id -20525 port-connection 2 port-type 0x6973706B model OutputPort", "output device-mask 2 device-match 2 icon-id -16563 index 1 name-id -20524 port-connection 1 port-type 0x6864706E model OutputPort"}
+ ok

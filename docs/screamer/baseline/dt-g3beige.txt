@@ -1,0 +1,45 @@
+### dev /pci/mac-io ls
+dev /pci/mac-io ls
+<phandle> via-cuda@16000
+<phandle> nvram@60000
+<phandle> escc@13000
+<phandle> escc-legacy@12000
+<phandle> ata-3@20000
+<phandle> ata-3@21000
+<phandle> davbus@14000
+ ok
+
+### dev /pci/mac-io/davbus .properties
+dev /pci/mac-io/davbus .properties
+name                      "davbus"
+device_type               "soundbus"
+compatible                "davbus"
+built-in                  <empty>
+reg                       00014000   00001000
+                          00008800   00000100
+                          00008900   00000100
+AAPL,interrupts           -- c : 00 00 00 11 00 00 00 08 00 00 00 09
+AAPL,address              -- c : 81 09 40 00 81 08 88 00 81 08 89 00
+driver-ptr                390510
+driver-ref                ffcc
+AAPL,sndio-plugin-id      1ce080
+ ok
+
+### dev /pci/mac-io/davbus/sound .properties
+dev /pci/mac-io/davbus/sound .properties
+name                      "sound"
+device_type               "soundchip"
+compatible                {"screamer", "awacs"}
+model                     "343S0184"
+vendor-id                 106b
+device-id                 5
+sub-frame                 0
+object-model-version      1
+sample-rates              -- c : 00 00 00 02 56 22 00 00 ac 44 00 00
+driver-ptr                3a4060
+driver-ref                ffcb
+AAPL,sndhw-plugin-id      3a3350
+AAPL,output-component     c0021
+AAPL,input-component      20023
+AAPL,port-handler-component 20024
+ ok
