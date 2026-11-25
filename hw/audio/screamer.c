@@ -33,6 +33,8 @@
 #include "hw/audio/screamer.h"
 #include "hw/ppc/mac_dbdma.h"
 #include "system/dma.h"
+#include "system/runstate.h"
+#include "migration/vmstate.h"
 #include "trace.h"
 
 /* chip registers */
@@ -49,6 +51,12 @@
 #define CODEC_STAT_MANUFACTURER_CRYSTAL    0x100
 #define CODEC_STAT_AWACS_REVISION          0x3000
 #define CODEC_STAT_MASK_VALID              (0x1 << 22)
+
+/* SND_CTRL bits 8-10 select the sample rate */
+static const uint32_t screamer_rates[8] = {
+    44100, 29400, 22050, 17640, 14700, 11025, 8820, 7350
+};
+#define SND_CTRL_RATE(v)   screamer_rates[((v) & 0x700) >> 8]
 
 /* Copy a DBDMA output request into the ring and complete it */
 static void pmac_screamer_tx_transfer(DBDMA_io *io)
@@ -133,7 +141,7 @@ static void pmac_screamer_rx(DBDMA_io *io)
 {
     ScreamerState *s = io->opaque;
     DBDMAState *dbs = s->dbdma;
-    DBDMA_channel *ch = &dbs->channels[0x12];
+    DBDMA_channel *ch = &dbs->channels[s->rx_channel];
 
     trace_screamer_dma_rx(io->addr, io->len);
 
@@ -168,6 +176,8 @@ void macio_screamer_register_dma(ScreamerState *s, void *dbdma,
     DeviceState *dev = DEVICE(s);
 
     s->dbdma = dbdma;
+    s->tx_channel = txchannel;
+    s->rx_channel = rxchannel;
     DBDMA_register_channel(dbdma, txchannel,
                            qdev_get_gpio_in_named(dev, "dbdma-irq", 0),
                            pmac_screamer_tx, pmac_screamer_flush, s);
@@ -277,12 +287,8 @@ static void screamer_update_volume(ScreamerState *s)
 
 static void screamer_control_write(ScreamerState *s, uint32_t val)
 {
-    static const uint32_t rates[8] = {
-        44100, 29400, 22050, 17640, 14700, 11025, 8820, 7350
-    };
-
     /* Basic rate selection */
-    s->rate = rates[(val & 0x700) >> 8];
+    s->rate = SND_CTRL_RATE(val);
     s->regs[SND_CTRL_REG] = val;
 
     trace_screamer_control_write(val, s->rate);
@@ -411,8 +417,89 @@ static void screamer_reset_hold(Object *obj, ResetType type)
     s->rate = 44100;
     s->rpos = 0;
     s->count = 0;
+    s->resume_deferred = false;
 
     screamer_update_settings(s, false);
+}
+
+/*
+ * Migration
+ *
+ * A deferred TX request is a copy of the DBDMA channel's DBDMA_io and
+ * holds pointers (dma_end etc.) that can't be migrated. It hasn't
+ * completed and no data was consumed, and the DBDMA channel's current
+ * command and registers are migrated by the DBDMA device. So only record
+ * that one existed, and once the VM runs again clear the channel's
+ * "processing" flag and kick DBDMA: it re-issues the same command into
+ * pmac_screamer_tx(). Doing this from a run-state handler rather than
+ * post_load avoids depending on the DBDMA device's load order (its own
+ * load restores "processing").
+ */
+static int screamer_pre_save(void *opaque)
+{
+    ScreamerState *s = opaque;
+
+    s->tx_deferred = s->io.len != 0;
+    return 0;
+}
+
+static int screamer_post_load(void *opaque, int version_id)
+{
+    ScreamerState *s = opaque;
+
+    if (s->rpos >= SCREAMER_BUFFER_SIZE || s->count > SCREAMER_BUFFER_SIZE) {
+        return -EINVAL;
+    }
+
+    s->rate = SND_CTRL_RATE(s->regs[SND_CTRL_REG]);
+    memset(&s->io, 0, sizeof(s->io));
+    s->resume_deferred = s->tx_deferred;
+
+    screamer_update_settings(s, true);
+    screamer_update_volume(s);
+    return 0;
+}
+
+static void screamer_vm_state_change(void *opaque, bool running,
+                                     RunState state)
+{
+    ScreamerState *s = opaque;
+    DBDMAState *dbs = s->dbdma;
+
+    if (!running || !s->resume_deferred || !dbs) {
+        return;
+    }
+    s->resume_deferred = false;
+    trace_screamer_migrate_resume(s->tx_channel);
+    dbs->channels[s->tx_channel].io.processing = false;
+    DBDMA_kick(dbs);
+}
+
+static const VMStateDescription vmstate_screamer = {
+    .name = "screamer",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .pre_save = screamer_pre_save,
+    .post_load = screamer_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(regs, ScreamerState, 6),
+        VMSTATE_UINT32_ARRAY(codec_ctrl_regs, ScreamerState, 8),
+        VMSTATE_UINT32(rpos, ScreamerState),
+        VMSTATE_UINT32(count, ScreamerState),
+        VMSTATE_UINT8_ARRAY(buf, ScreamerState, SCREAMER_BUFFER_SIZE),
+        VMSTATE_BOOL(tx_deferred, ScreamerState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static void screamer_unrealize(DeviceState *dev)
+{
+    ScreamerState *s = SCREAMER(dev);
+
+    if (s->vmstate_change) {
+        qemu_del_vm_change_state_handler(s->vmstate_change);
+        s->vmstate_change = NULL;
+    }
 }
 
 static void screamer_realize(DeviceState *dev, Error **errp)
@@ -427,7 +514,11 @@ static void screamer_realize(DeviceState *dev, Error **errp)
     screamer_update_settings(s, true);
     if (!s->voice) {
         error_setg(errp, "screamer: initializing audio stream failed");
+        return;
     }
+
+    s->vmstate_change = qemu_add_vm_change_state_handler(
+        screamer_vm_state_change, s);
 }
 
 static void screamer_init(Object *obj)
@@ -454,10 +545,11 @@ static void screamer_class_init(ObjectClass *oc, const void *data)
     ResettableClass *rc = RESETTABLE_CLASS(oc);
 
     dc->realize = screamer_realize;
+    dc->unrealize = screamer_unrealize;
+    dc->vmsd = &vmstate_screamer;
     set_bit(DEVICE_CATEGORY_SOUND, dc->categories);
     device_class_set_props(dc, screamer_properties);
     rc->phases.hold = screamer_reset_hold;
-    /* No VMState yet (PLAN 2b-2): not migratable */
 }
 
 static const TypeInfo screamer_types[] = {

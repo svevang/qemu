@@ -60,10 +60,17 @@ struct ScreamerState {
     /* format the voice is currently open with */
     uint32_t voice_rate;
     bool big_endian;
-    DBDMA_io io;
+    DBDMA_io io;        /* deferred TX request (io.len != 0) */
+    int tx_channel;
+    int rx_channel;
 
     uint32_t regs[6];
     uint32_t codec_ctrl_regs[8];
+
+    /* migration */
+    bool tx_deferred;       /* saved: a TX request was deferred */
+    bool resume_deferred;   /* re-issue it once the VM runs */
+    VMChangeStateEntry *vmstate_change;
 };
 
 void macio_screamer_register_dma(ScreamerState *s, void *dbdma,

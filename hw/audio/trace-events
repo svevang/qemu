@@ -73,6 +73,7 @@ screamer_dma_tx(uint64_t addr, int len, uint32_t count) "addr 0x%"PRIx64" len 0x
 screamer_dma_tx_defer(int len, uint32_t count) "len 0x%x buffered 0x%"PRIx32
 screamer_dma_tx_resume(int len) "len 0x%x"
 screamer_dma_tx_drop(int len) "channel stopped, dropping deferred len 0x%x"
+screamer_migrate_resume(int channel) "re-issuing deferred DBDMA command on channel 0x%x"
 screamer_dma_rx(uint64_t addr, int len) "addr 0x%"PRIx64" len 0x%x (capture not implemented)"
 screamer_dma_flush(int channel) "channel 0x%x"
 screamer_audio_write(uint32_t rpos, uint32_t count, size_t len) "rpos 0x%"PRIx32" buffered 0x%"PRIx32" wrote %zu"
