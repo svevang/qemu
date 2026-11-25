@@ -163,6 +163,11 @@ struct DBDMAState {
     MemoryRegion mem;
     DBDMA_channel channels[DBDMA_CHANNELS];
     QEMUBH *bh;
+
+    /* DMA: commands and (for devices that use it) data */
+    MemoryRegion *dma_mr;   /* "dma-mr" link; NULL = system memory */
+    AddressSpace dma_as;
+    AddressSpace *as;
 };
 
 #define TYPE_MAC_DBDMA "mac-dbdma"
@@ -178,5 +183,6 @@ bool DBDMA_flush_stops_channel(DBDMA_io *io);
 void DBDMA_report_progress(DBDMA_io *io);
 void DBDMA_cancel(DBDMA_io *io);
 void DBDMA_reissue(DBDMAState *dbdma, int nchan);
+AddressSpace *DBDMA_get_address_space(DBDMAState *dbdma);
 
 #endif

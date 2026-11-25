@@ -45,6 +45,8 @@
 #include "qemu/module.h"
 #include "qemu/log.h"
 #include "system/dma.h"
+#include "system/address-spaces.h"
+#include "hw/core/qdev-properties.h"
 
 /* debug DBDMA */
 #define DEBUG_DBDMA 0
@@ -93,7 +95,7 @@ static void dbdma_cmdptr_load(DBDMA_channel *ch)
 {
     DBDMA_DPRINTFCH(ch, "dbdma_cmdptr_load 0x%08x\n",
                     ch->regs[DBDMA_CMDPTR_LO]);
-    dma_memory_read(&address_space_memory, ch->regs[DBDMA_CMDPTR_LO],
+    dma_memory_read(dbdma_from_ch(ch)->as, ch->regs[DBDMA_CMDPTR_LO],
                     &ch->current, sizeof(dbdma_cmd), MEMTXATTRS_UNSPECIFIED);
 }
 
@@ -103,7 +105,7 @@ static void dbdma_cmdptr_save(DBDMA_channel *ch)
                     ch->regs[DBDMA_CMDPTR_LO],
                     le16_to_cpu(ch->current.xfer_status),
                     le16_to_cpu(ch->current.res_count));
-    dma_memory_write(&address_space_memory, ch->regs[DBDMA_CMDPTR_LO],
+    dma_memory_write(dbdma_from_ch(ch)->as, ch->regs[DBDMA_CMDPTR_LO],
                      &ch->current, sizeof(dbdma_cmd), MEMTXATTRS_UNSPECIFIED);
 }
 
@@ -371,7 +373,7 @@ static void load_word(DBDMA_channel *ch, int key, uint32_t addr,
         return;
     }
 
-    dma_memory_read(&address_space_memory, addr, &current->cmd_dep, len,
+    dma_memory_read(dbdma_from_ch(ch)->as, addr, &current->cmd_dep, len,
                     MEMTXATTRS_UNSPECIFIED);
 
     if (conditional_wait(ch))
@@ -404,7 +406,7 @@ static void store_word(DBDMA_channel *ch, int key, uint32_t addr,
         return;
     }
 
-    dma_memory_write(&address_space_memory, addr, &current->cmd_dep, len,
+    dma_memory_write(dbdma_from_ch(ch)->as, addr, &current->cmd_dep, len,
                      MEMTXATTRS_UNSPECIFIED);
 
     if (conditional_wait(ch))
@@ -627,6 +629,16 @@ void DBDMA_cancel(DBDMA_io *io)
  * issue the current command again (after migration, when the device
  * couldn't keep the request).
  */
+/*
+ * The address space DBDMA fetches commands from. Devices should transfer
+ * their data through it too.
+ */
+AddressSpace *DBDMA_get_address_space(DBDMAState *dbdma)
+{
+    assert(dbdma->as);
+    return dbdma->as;
+}
+
 void DBDMA_reissue(DBDMAState *dbdma, int nchan)
 {
     dbdma->channels[nchan].io.processing = false;
@@ -988,13 +1000,38 @@ static void mac_dbdma_realize(DeviceState *dev, Error **errp)
     DBDMAState *s = MAC_DBDMA(dev);
 
     s->bh = qemu_bh_new_guarded(DBDMA_run_bh, s, &dev->mem_reentrancy_guard);
+
+    if (s->dma_mr) {
+        address_space_init(&s->dma_as, s->dma_mr, "dbdma");
+        s->as = &s->dma_as;
+    } else {
+        s->as = &address_space_memory;
+    }
 }
+
+static void mac_dbdma_unrealize(DeviceState *dev)
+{
+    DBDMAState *s = MAC_DBDMA(dev);
+
+    if (s->as == &s->dma_as) {
+        address_space_destroy(&s->dma_as);
+    }
+    s->as = NULL;
+    qemu_bh_delete(s->bh);
+}
+
+static const Property mac_dbdma_properties[] = {
+    DEFINE_PROP_LINK("dma-mr", DBDMAState, dma_mr, TYPE_MEMORY_REGION,
+                     MemoryRegion *),
+};
 
 static void mac_dbdma_class_init(ObjectClass *oc, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(oc);
 
     dc->realize = mac_dbdma_realize;
+    dc->unrealize = mac_dbdma_unrealize;
+    device_class_set_props(dc, mac_dbdma_properties);
     device_class_set_legacy_reset(dc, mac_dbdma_reset);
     dc->vmsd = &vmstate_dbdma;
 }

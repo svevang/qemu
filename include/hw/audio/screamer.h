@@ -47,6 +47,7 @@ struct ScreamerState {
     MemoryRegion mem;
     qemu_irq irq;
     void *dbdma;
+    AddressSpace *dma_as;   /* DBDMA's; set by macio_screamer_register_dma */
     qemu_irq dma_tx_irq;
     qemu_irq dma_rx_irq;
 

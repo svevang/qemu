@@ -29,6 +29,7 @@
 #include "hw/misc/macio/cuda.h"
 #include "hw/pci/pci.h"
 #include "hw/ppc/mac_dbdma.h"
+#include "system/address-spaces.h"
 #include "hw/core/qdev-properties.h"
 #include "migration/vmstate.h"
 #include "hw/char/escc.h"
@@ -95,6 +96,13 @@ static bool macio_common_realize(PCIDevice *d, Error **errp)
     MacIOState *s = MACIO(d);
     SysBusDevice *sbd;
 
+    /*
+     * DBDMA (and the devices using it) master into system memory. The PCI
+     * bus-master address space would be more faithful, but would make all
+     * DMA depend on guests enabling bus mastering on macio.
+     */
+    object_property_set_link(OBJECT(&s->dbdma), "dma-mr",
+                             OBJECT(get_system_memory()), &error_abort);
     if (!qdev_realize(DEVICE(&s->dbdma), BUS(&s->macio_bus), errp)) {
         return false;
     }

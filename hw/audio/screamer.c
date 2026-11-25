@@ -75,10 +75,10 @@ static void pmac_screamer_tx_transfer(DBDMA_io *io)
 
     trace_screamer_dma_tx(io->addr, io->len, s->count);
 
-    dma_memory_read(&address_space_memory, io->addr, &s->buf[wpos],
+    dma_memory_read(s->dma_as, io->addr, &s->buf[wpos],
                     first, MEMTXATTRS_UNSPECIFIED);
     if (first < io->len) {
-        dma_memory_read(&address_space_memory, io->addr + first, s->buf,
+        dma_memory_read(s->dma_as, io->addr + first, s->buf,
                         io->len - first, MEMTXATTRS_UNSPECIFIED);
     }
     s->count += io->len;
@@ -163,10 +163,10 @@ static void pmac_screamer_rx_transfer(DBDMA_io *io)
 
     trace_screamer_dma_rx(io->addr, io->len, s->rx_count);
 
-    dma_memory_write(&address_space_memory, io->addr, &s->rxbuf[s->rx_rpos],
+    dma_memory_write(s->dma_as, io->addr, &s->rxbuf[s->rx_rpos],
                      first, MEMTXATTRS_UNSPECIFIED);
     if (first < io->len) {
-        dma_memory_write(&address_space_memory, io->addr + first, s->rxbuf,
+        dma_memory_write(s->dma_as, io->addr + first, s->rxbuf,
                          io->len - first, MEMTXATTRS_UNSPECIFIED);
     }
     s->rx_rpos = (s->rx_rpos + io->len) % SCREAMER_BUFFER_SIZE;
@@ -290,6 +290,8 @@ void macio_screamer_register_dma(ScreamerState *s, void *dbdma,
     DeviceState *dev = DEVICE(s);
 
     s->dbdma = dbdma;
+    /* transfer data through the same address space DBDMA reads commands */
+    s->dma_as = DBDMA_get_address_space(dbdma);
     s->tx_channel = txchannel;
     s->rx_channel = rxchannel;
     DBDMA_register_channel(dbdma, txchannel,

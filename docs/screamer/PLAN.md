@@ -295,7 +295,7 @@ These are not caused by porting, but they're needed for a usable result:
    phase, like `asc.c` does.
 9. **DMA address space:** the code uses `address_space_memory` directly.
    That's fine for these machines, but the macio DMA AS could be passed in
-   instead, which would be cleaner.
+   instead, which would be cleaner. *Done, see port status.*
 
 ### 2c. Suggested order
 
@@ -400,8 +400,27 @@ longer touches `DBDMA_channel`; `mac_dbdma.c` exports four helpers:
 - Re-tested: playback, capture (none/wav), migration during playback and
   during capture, and PipeWire capture content all pass on both machines.
 
+**DMA address space:** 2b-9 is done.
+- There was no macio DMA address space to pass in: the DBDMA engine,
+  IDE and the screamer all used `address_space_memory` directly.
+- `mac-dbdma` now has a `dma-mr` link. Realize builds a `dbdma` address
+  space from it, falling back to system memory if it isn't set.
+  `DBDMA_get_address_space()` exports it.
+- DBDMA command fetches and `LOAD_WORD`/`STORE_WORD` use it. So does
+  the screamer's data path (set in `macio_screamer_register_dma`), so
+  commands and data can't end up in different address spaces.
+- macio sets the link to system memory, so behaviour is unchanged.
+  `info mtree` shows the `dbdma` address space on both machines.
+- **Not chosen:** macio's PCI bus-master address space would be more
+  faithful. But then all DMA would depend on guests enabling bus
+  mastering on macio, which can't be checked for Mac OS 9 yet.
+- **Not changed:** IDE (`hw/ide/macio.c`) still uses
+  `address_space_memory`. The tests boot with `-kernel`/`-initrd` and
+  never exercise IDE DMA.
+- Re-tested: full suite passes on both machines (playback, capture,
+  migration during playback and capture, PipeWire content).
+
 **Not done:**
-- 2b-9: DMA address space.
 - Headphone sense bits (`codec_stat` bits 0-3) always read 0.
 - Mac OS 9 testing.
 
