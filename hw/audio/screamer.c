@@ -28,6 +28,7 @@
 #include "qemu/osdep.h"
 #include "qapi/error.h"
 #include "qemu/log.h"
+#include "qemu/timer.h"
 #include "hw/core/irq.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/audio/screamer.h"
@@ -57,6 +58,10 @@ static const uint32_t screamer_rates[8] = {
     44100, 29400, 22050, 17640, 14700, 11025, 8820, 7350
 };
 #define SND_CTRL_RATE(v)   screamer_rates[((v) & 0x700) >> 8]
+
+static void screamer_update_volume(ScreamerState *s);
+static void screamer_update_input_volume(ScreamerState *s);
+static void screamer_set_input_active(ScreamerState *s, bool on);
 
 /* Copy a DBDMA output request into the ring and complete it */
 static void pmac_screamer_tx_transfer(DBDMA_io *io)
@@ -118,11 +123,23 @@ static void pmac_screamer_flush(DBDMA_io *io)
      * the guest has reprogrammed the channel for a new stream, and its
      * "processing" flag would keep the channel from starting again.
      */
-    if (s->io.len && s->io.channel == ch &&
-        (((mask & RUN) && !(value & RUN)) || ((mask & PAUSE) && (value & PAUSE)))) {
-        trace_screamer_dma_tx_drop(s->io.len);
-        s->io.len = 0;
-        ch->io.processing = false;
+    if (((mask & RUN) && !(value & RUN)) || ((mask & PAUSE) && (value & PAUSE))) {
+        if (ch->channel == s->tx_channel && s->io.len) {
+            trace_screamer_dma_tx_drop(s->io.len);
+            s->io.len = 0;
+            ch->io.processing = false;
+        }
+        if (ch->channel == s->rx_channel) {
+            if (s->rx_io.len) {
+                trace_screamer_dma_rx_drop(s->rx_io.len);
+                s->rx_io.len = 0;
+                ch->io.processing = false;
+            }
+            /* capture stopped: release the input, discard stale samples */
+            screamer_set_input_active(s, false);
+            s->rx_rpos = 0;
+            s->rx_count = 0;
+        }
     }
 
     cmd = le16_to_cpu(current->command) & COMMAND_MASK;
@@ -137,21 +154,109 @@ static void pmac_screamer_flush(DBDMA_io *io)
     }
 }
 
+/* Copy captured samples from the ring into a DBDMA input request */
+static void pmac_screamer_rx_transfer(DBDMA_io *io)
+{
+    ScreamerState *s = io->opaque;
+    uint32_t first = MIN((uint32_t)io->len, SCREAMER_BUFFER_SIZE - s->rx_rpos);
+
+    trace_screamer_dma_rx(io->addr, io->len, s->rx_count);
+
+    dma_memory_write(&address_space_memory, io->addr, &s->rxbuf[s->rx_rpos],
+                     first, MEMTXATTRS_UNSPECIFIED);
+    if (first < io->len) {
+        dma_memory_write(&address_space_memory, io->addr + first, s->rxbuf,
+                         io->len - first, MEMTXATTRS_UNSPECIFIED);
+    }
+    s->rx_rpos = (s->rx_rpos + io->len) % SCREAMER_BUFFER_SIZE;
+    s->rx_count -= io->len;
+
+    io->len = 0;
+    io->dma_end(io);
+}
+
 static void pmac_screamer_rx(DBDMA_io *io)
 {
     ScreamerState *s = io->opaque;
-    DBDMAState *dbs = s->dbdma;
-    DBDMA_channel *ch = &dbs->channels[s->rx_channel];
 
-    trace_screamer_dma_rx(io->addr, io->len);
+    /* The guest is capturing: make sure the input is running */
+    screamer_set_input_active(s, true);
 
-    /*
-     * Capture is not implemented. FIXME (from the original WIP): stop the
-     * channel after updating with status to stop MacOS 9 freezing.
-     */
-    ch->regs[DBDMA_STATUS] = 0x0;
+    if (s->rx_count < io->len) {
+        /*
+         * Not enough samples yet: complete the request once the input
+         * has delivered them. This paces RX DMA at the sample rate.
+         */
+        memcpy(&s->rx_io, io, sizeof(DBDMA_io));
+        trace_screamer_dma_rx_defer(io->len, s->rx_count);
+        return;
+    }
 
-    io->dma_end(io);
+    pmac_screamer_rx_transfer(io);
+}
+
+/* Complete a deferred RX request once enough samples are buffered */
+static void screamer_rx_resume(ScreamerState *s)
+{
+    if (s->rx_io.len && s->rx_count >= (uint32_t)s->rx_io.len) {
+        DBDMA_io io = s->rx_io;
+
+        s->rx_io.len = 0;
+        trace_screamer_dma_rx_resume(io.len);
+        pmac_screamer_rx_transfer(&io);
+    }
+}
+
+/* Append silence to the capture ring (used when there is no input voice) */
+static void screamer_rx_push_silence(ScreamerState *s, uint32_t len)
+{
+    len = MIN(len, SCREAMER_BUFFER_SIZE - s->rx_count);
+    while (len) {
+        uint32_t wpos = (s->rx_rpos + s->rx_count) % SCREAMER_BUFFER_SIZE;
+        uint32_t chunk = MIN(len, SCREAMER_BUFFER_SIZE - wpos);
+
+        memset(&s->rxbuf[wpos], 0, chunk);
+        s->rx_count += chunk;
+        len -= chunk;
+    }
+    screamer_rx_resume(s);
+}
+
+static void screamer_in_cb(void *opaque, int avail)
+{
+    ScreamerState *s = opaque;
+
+    /* Take what the backend has, as far as the ring has room */
+    while (avail > 0 && s->rx_count < SCREAMER_BUFFER_SIZE) {
+        uint32_t wpos = (s->rx_rpos + s->rx_count) % SCREAMER_BUFFER_SIZE;
+        uint32_t chunk = MIN(SCREAMER_BUFFER_SIZE - s->rx_count,
+                             SCREAMER_BUFFER_SIZE - wpos);
+        size_t len;
+
+        chunk = MIN(chunk, (uint32_t)avail);
+        len = audio_be_read(s->audio_be, s->voice_in, &s->rxbuf[wpos], chunk);
+        trace_screamer_audio_read(s->rx_count, len);
+        if (!len) {
+            break;
+        }
+        s->rx_count += len;
+        avail -= len;
+    }
+
+    screamer_rx_resume(s);
+}
+
+static void screamer_set_input_active(ScreamerState *s, bool on)
+{
+    if (s->in_active == on) {
+        return;
+    }
+    s->in_active = on;
+    s->silence_ns = 0;
+    trace_screamer_input_active(on);
+    if (s->voice_in) {
+        audio_be_set_active_in(s->audio_be, s->voice_in, on);
+    }
 }
 
 /*
@@ -214,6 +319,27 @@ static void screamer_out_cb(void *opaque, int avail)
         trace_screamer_dma_tx_resume(io.len);
         pmac_screamer_tx_transfer(&io);
     }
+
+    /*
+     * No capture voice (backend without input): feed the guest silence so
+     * RX DMA still makes progress. Pace it by virtual time at the current
+     * sample rate (4 bytes per frame), not by the output's free space,
+     * which is the whole buffer whenever nothing is playing.
+     */
+    if (s->in_active && !s->voice_in) {
+        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        uint64_t frames;
+
+        if (!s->silence_ns) {
+            s->silence_ns = now;
+        }
+        frames = muldiv64(now - s->silence_ns, s->rate, NANOSECONDS_PER_SECOND);
+        if (frames) {
+            /* advance by exactly the time those frames cover */
+            s->silence_ns += muldiv64(frames, NANOSECONDS_PER_SECOND, s->rate);
+            screamer_rx_push_silence(s, MIN(frames * 4, SCREAMER_BUFFER_SIZE));
+        }
+    }
 }
 
 /* (Re)open the output voice, but only if the stream format changed */
@@ -243,6 +369,24 @@ static void screamer_update_settings(ScreamerState *s, bool force)
     trace_screamer_set_format(s->rate, big_endian);
 
     audio_be_set_active_out(s->audio_be, s->voice, true);
+    screamer_update_volume(s);
+
+    /*
+     * Capture uses the same rate and byte order as playback. If the
+     * backend can't capture, don't retry (and re-log) on every reopen.
+     */
+    if (s->in_unavailable) {
+        return;
+    }
+    s->voice_in = audio_be_open_in(s->audio_be, s->voice_in, "screamer.in", s,
+                                   screamer_in_cb, &as);
+    if (!s->voice_in) {
+        s->in_unavailable = true;
+        trace_screamer_input_unavailable();
+    } else {
+        audio_be_set_active_in(s->audio_be, s->voice_in, s->in_active);
+        screamer_update_input_volume(s);
+    }
 }
 
 /*
@@ -285,6 +429,33 @@ static void screamer_update_volume(ScreamerState *s)
                                (0xf - att_l) * 17, (0xf - att_r) * 17);
 }
 
+/*
+ * Codec register 0: input mux (CD bit 9, mic bit 10, line bit 11) and
+ * input gain (right bits 0-3, left bits 4-7, 1.5 dB steps of *gain*).
+ * QEMU can't amplify, so maximum gain maps to full scale and lower gain
+ * values attenuate by 1.5 dB per step. No source selected mutes input.
+ */
+#define CODEC_REG0_MUX_MASK   (0x7 << 9)
+#define CODEC_GAIN_RIGHT(v)   ((v) & 0xf)
+#define CODEC_GAIN_LEFT(v)    (((v) >> 4) & 0xf)
+
+static const uint8_t screamer_in_gain[16] = {
+    19, 22, 27, 32, 38, 45, 54, 64, 76, 90, 107, 128, 152, 180, 214, 255
+};
+
+static void screamer_update_input_volume(ScreamerState *s)
+{
+    uint32_t r0 = s->codec_ctrl_regs[0x0];
+    bool muted = !(r0 & CODEC_REG0_MUX_MASK);
+    uint8_t l = screamer_in_gain[CODEC_GAIN_LEFT(r0)];
+    uint8_t r = screamer_in_gain[CODEC_GAIN_RIGHT(r0)];
+
+    trace_screamer_set_input_volume(muted, l, r);
+    if (s->voice_in) {
+        audio_be_set_volume_in_lr(s->audio_be, s->voice_in, muted, l, r);
+    }
+}
+
 static void screamer_control_write(ScreamerState *s, uint32_t val)
 {
     /* Basic rate selection */
@@ -308,6 +479,9 @@ static void screamer_codec_write(ScreamerState *s, hwaddr addr, uint64_t val)
     s->codec_ctrl_regs[addr] = val;
 
     switch (addr) {
+    case 0x0:           /* input mux and gain */
+        screamer_update_input_volume(s);
+        break;
     case 0x1:           /* mute bits */
     case CODEC_VOL_A:   /* headphone/line-out attenuation */
     case CODEC_VOL_C:   /* speaker attenuation */
@@ -417,7 +591,12 @@ static void screamer_reset_hold(Object *obj, ResetType type)
     s->rate = 44100;
     s->rpos = 0;
     s->count = 0;
-    s->resume_deferred = false;
+    memset(&s->rx_io, 0, sizeof(s->rx_io));
+    s->rx_rpos = 0;
+    s->rx_count = 0;
+    screamer_set_input_active(s, false);
+    s->tx_resume = false;
+    s->rx_resume = false;
 
     screamer_update_settings(s, false);
 }
@@ -425,7 +604,7 @@ static void screamer_reset_hold(Object *obj, ResetType type)
 /*
  * Migration
  *
- * A deferred TX request is a copy of the DBDMA channel's DBDMA_io and
+ * A deferred TX or RX request is a copy of the DBDMA channel's DBDMA_io and
  * holds pointers (dma_end etc.) that can't be migrated. It hasn't
  * completed and no data was consumed, and the DBDMA channel's current
  * command and registers are migrated by the DBDMA device. So only record
@@ -440,6 +619,7 @@ static int screamer_pre_save(void *opaque)
     ScreamerState *s = opaque;
 
     s->tx_deferred = s->io.len != 0;
+    s->rx_deferred = s->rx_io.len != 0;
     return 0;
 }
 
@@ -447,13 +627,17 @@ static int screamer_post_load(void *opaque, int version_id)
 {
     ScreamerState *s = opaque;
 
-    if (s->rpos >= SCREAMER_BUFFER_SIZE || s->count > SCREAMER_BUFFER_SIZE) {
+    if (s->rpos >= SCREAMER_BUFFER_SIZE || s->count > SCREAMER_BUFFER_SIZE ||
+        s->rx_rpos >= SCREAMER_BUFFER_SIZE ||
+        s->rx_count > SCREAMER_BUFFER_SIZE) {
         return -EINVAL;
     }
 
     s->rate = SND_CTRL_RATE(s->regs[SND_CTRL_REG]);
     memset(&s->io, 0, sizeof(s->io));
-    s->resume_deferred = s->tx_deferred;
+    memset(&s->rx_io, 0, sizeof(s->rx_io));
+    s->tx_resume = s->tx_deferred;
+    s->rx_resume = s->rx_deferred;
 
     screamer_update_settings(s, true);
     screamer_update_volume(s);
@@ -466,19 +650,26 @@ static void screamer_vm_state_change(void *opaque, bool running,
     ScreamerState *s = opaque;
     DBDMAState *dbs = s->dbdma;
 
-    if (!running || !s->resume_deferred || !dbs) {
+    if (!running || !dbs || (!s->tx_resume && !s->rx_resume)) {
         return;
     }
-    s->resume_deferred = false;
-    trace_screamer_migrate_resume(s->tx_channel);
-    dbs->channels[s->tx_channel].io.processing = false;
+    if (s->tx_resume) {
+        s->tx_resume = false;
+        trace_screamer_migrate_resume(s->tx_channel);
+        dbs->channels[s->tx_channel].io.processing = false;
+    }
+    if (s->rx_resume) {
+        s->rx_resume = false;
+        trace_screamer_migrate_resume(s->rx_channel);
+        dbs->channels[s->rx_channel].io.processing = false;
+    }
     DBDMA_kick(dbs);
 }
 
 static const VMStateDescription vmstate_screamer = {
     .name = "screamer",
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .pre_save = screamer_pre_save,
     .post_load = screamer_post_load,
     .fields = (const VMStateField[]) {
@@ -488,6 +679,11 @@ static const VMStateDescription vmstate_screamer = {
         VMSTATE_UINT32(count, ScreamerState),
         VMSTATE_UINT8_ARRAY(buf, ScreamerState, SCREAMER_BUFFER_SIZE),
         VMSTATE_BOOL(tx_deferred, ScreamerState),
+        VMSTATE_UINT32(rx_rpos, ScreamerState),
+        VMSTATE_UINT32(rx_count, ScreamerState),
+        VMSTATE_UINT8_ARRAY(rxbuf, ScreamerState, SCREAMER_BUFFER_SIZE),
+        VMSTATE_BOOL(rx_deferred, ScreamerState),
+        VMSTATE_BOOL(in_active, ScreamerState),
         VMSTATE_END_OF_LIST()
     }
 };

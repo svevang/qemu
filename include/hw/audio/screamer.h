@@ -52,6 +52,7 @@ struct ScreamerState {
 
     AudioBackend *audio_be;
     SWVoiceOut *voice;
+    SWVoiceIn *voice_in;    /* NULL if the backend can't capture */
     /* ring buffer between DBDMA (producer) and the audio backend */
     uint8_t buf[SCREAMER_BUFFER_SIZE];
     uint32_t rpos;      /* next byte to play */
@@ -61,6 +62,15 @@ struct ScreamerState {
     uint32_t voice_rate;
     bool big_endian;
     DBDMA_io io;        /* deferred TX request (io.len != 0) */
+
+    /* capture: audio backend (producer) -> ring -> DBDMA RX (consumer) */
+    uint8_t rxbuf[SCREAMER_BUFFER_SIZE];
+    uint32_t rx_rpos;
+    uint32_t rx_count;
+    DBDMA_io rx_io;     /* deferred RX request (rx_io.len != 0) */
+    bool in_active;     /* input open only while the guest runs RX DMA */
+    bool in_unavailable; /* backend can't capture: don't retry opening */
+    int64_t silence_ns; /* fallback silence: virtual time already covered */
     int tx_channel;
     int rx_channel;
 
@@ -69,7 +79,9 @@ struct ScreamerState {
 
     /* migration */
     bool tx_deferred;       /* saved: a TX request was deferred */
-    bool resume_deferred;   /* re-issue it once the VM runs */
+    bool rx_deferred;       /* saved: an RX request was deferred */
+    bool tx_resume;         /* re-issue them once the VM runs */
+    bool rx_resume;
     VMChangeStateEntry *vmstate_change;
 };
 

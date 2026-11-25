@@ -74,6 +74,13 @@ screamer_dma_tx_defer(int len, uint32_t count) "len 0x%x buffered 0x%"PRIx32
 screamer_dma_tx_resume(int len) "len 0x%x"
 screamer_dma_tx_drop(int len) "channel stopped, dropping deferred len 0x%x"
 screamer_migrate_resume(int channel) "re-issuing deferred DBDMA command on channel 0x%x"
-screamer_dma_rx(uint64_t addr, int len) "addr 0x%"PRIx64" len 0x%x (capture not implemented)"
+screamer_dma_rx(uint64_t addr, int len, uint32_t count) "addr 0x%"PRIx64" len 0x%x buffered 0x%"PRIx32
+screamer_dma_rx_defer(int len, uint32_t count) "len 0x%x buffered 0x%"PRIx32
+screamer_dma_rx_resume(int len) "len 0x%x"
+screamer_dma_rx_drop(int len) "channel stopped, dropping deferred len 0x%x"
+screamer_audio_read(uint32_t count, size_t len) "buffered 0x%"PRIx32" read %zu"
+screamer_input_active(bool on) "capture input %d"
+screamer_input_unavailable(void) "backend has no capture: feeding silence"
+screamer_set_input_volume(bool muted, uint8_t l, uint8_t r) "muted %d volume L %u R %u"
 screamer_dma_flush(int channel) "channel 0x%x"
 screamer_audio_write(uint32_t rpos, uint32_t count, size_t len) "rpos 0x%"PRIx32" buffered 0x%"PRIx32" wrote %zu"
