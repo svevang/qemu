@@ -347,7 +347,7 @@ static void ppc_heathrow_init(MachineState *machine)
     /* Mac OS X requires a "known good" clock-frequency value; pass it one. */
     fw_cfg_add_i32(fw_cfg, FW_CFG_PPC_CLOCKFREQ, CLOCKFREQ);
     fw_cfg_add_i32(fw_cfg, FW_CFG_PPC_BUSFREQ, BUSFREQ);
-    /* local experiment: no screamer device yet, node is for DT inspection */
+    /* macio always contains a screamer: let OpenBIOS describe it */
     fw_cfg_add_i32(fw_cfg, FW_CFG_PPC_HAS_SCREAMER, 1);
 
     /* MacOS NDRV VGA driver */

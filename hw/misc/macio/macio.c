@@ -111,6 +111,13 @@ static bool macio_common_realize(PCIDevice *d, Error **errp)
         return false;
     }
 
+    if (!qdev_realize(DEVICE(&s->screamer), BUS(&s->macio_bus), errp)) {
+        return false;
+    }
+    sbd = SYS_BUS_DEVICE(&s->screamer);
+    memory_region_add_subregion(&s->bar, 0x14000,
+                                sysbus_mmio_get_region(sbd, 0));
+
     macio_bar_setup(s);
     pci_register_bar(d, 0, PCI_BASE_ADDRESS_SPACE_MEMORY, &s->bar);
 
@@ -134,6 +141,22 @@ static bool macio_realize_ide(MacIOState *s, MACIOIDEState *ide,
     sysbus_connect_irq(sbd, 1, irq1);
 
     return true;
+}
+
+/*
+ * Wire the screamer IRQs (status, TX DMA, RX DMA) and its DBDMA channels.
+ * The IRQs must be connected before the channels are registered, because
+ * DBDMA_register_channel() copies the qemu_irq values.
+ */
+static void macio_screamer_connect(MacIOState *s, qemu_irq irq,
+                                   qemu_irq tx_dma_irq, qemu_irq rx_dma_irq)
+{
+    SysBusDevice *sbd = SYS_BUS_DEVICE(&s->screamer);
+
+    sysbus_connect_irq(sbd, 0, irq);
+    sysbus_connect_irq(sbd, 1, tx_dma_irq);
+    sysbus_connect_irq(sbd, 2, rx_dma_irq);
+    macio_screamer_register_dma(&s->screamer, &s->dbdma, 0x10, 0x12);
 }
 
 static void macio_oldworld_realize(PCIDevice *d, Error **errp)
@@ -191,6 +214,11 @@ static void macio_oldworld_realize(PCIDevice *d, Error **errp)
                            0x1a, errp)) {
         return;
     }
+
+    macio_screamer_connect(s,
+                           qdev_get_gpio_in(pic_dev, OLDWORLD_SCREAMER_IRQ),
+                           qdev_get_gpio_in(pic_dev, OLDWORLD_SCREAMER_TX_DMA_IRQ),
+                           qdev_get_gpio_in(pic_dev, OLDWORLD_SCREAMER_RX_DMA_IRQ));
 }
 
 static void macio_init_ide(MacIOState *s, MACIOIDEState *ide, int index)
@@ -344,6 +372,11 @@ static void macio_newworld_realize(PCIDevice *d, Error **errp)
         memory_region_add_subregion(&s->bar, 0x16000,
                                     sysbus_mmio_get_region(sbd, 0));
     }
+
+    macio_screamer_connect(s,
+                           qdev_get_gpio_in(pic_dev, NEWWORLD_SCREAMER_IRQ),
+                           qdev_get_gpio_in(pic_dev, NEWWORLD_SCREAMER_TX_DMA_IRQ),
+                           qdev_get_gpio_in(pic_dev, NEWWORLD_SCREAMER_RX_DMA_IRQ));
 }
 
 static void macio_newworld_init(Object *obj)
@@ -373,6 +406,8 @@ static void macio_instance_init(Object *obj)
     object_initialize_child(obj, "dbdma", &s->dbdma, TYPE_MAC_DBDMA);
 
     object_initialize_child(obj, "escc", &s->escc, TYPE_ESCC);
+
+    object_initialize_child(obj, "screamer", &s->screamer, TYPE_SCREAMER);
 }
 
 static const VMStateDescription vmstate_macio_oldworld = {

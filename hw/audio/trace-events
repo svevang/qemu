@@ -61,3 +61,17 @@ virtio_snd_handle_event(void) "event queue callback called"
 virtio_snd_pcm_stream_flush(uint32_t stream) "flushing stream %"PRIu32
 virtio_snd_handle_tx_xfer(void) "tx queue callback called"
 virtio_snd_handle_rx_xfer(void) "rx queue callback called"
+
+# screamer.c
+screamer_read(uint64_t reg, uint32_t val) "reg 0x%"PRIx64" -> 0x%08"PRIx32
+screamer_write(uint64_t reg, uint64_t val) "reg 0x%"PRIx64" <- 0x%08"PRIx64
+screamer_control_write(uint32_t val, uint32_t rate) "val 0x%08"PRIx32" rate %"PRIu32
+screamer_codec_write(uint64_t reg, uint64_t val) "codec reg %"PRIu64" <- 0x%03"PRIx64
+screamer_set_format(uint32_t rate, bool big_endian) "rate %"PRIu32" big_endian %d"
+screamer_set_volume(bool muted, uint8_t att_l, uint8_t att_r) "muted %d attenuation L %u R %u"
+screamer_dma_tx(uint64_t addr, int len, uint32_t bpos) "addr 0x%"PRIx64" len 0x%x bpos 0x%"PRIx32
+screamer_dma_tx_defer(int len, uint32_t bpos) "len 0x%x bpos 0x%"PRIx32
+screamer_dma_tx_resume(int len) "len 0x%x"
+screamer_dma_rx(uint64_t addr, int len) "addr 0x%"PRIx64" len 0x%x (capture not implemented)"
+screamer_dma_flush(int channel) "channel 0x%x"
+screamer_audio_write(uint32_t ppos, uint32_t bpos, int len) "ppos 0x%"PRIx32" bpos 0x%"PRIx32" wrote %d"
